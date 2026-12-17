@@ -371,14 +371,26 @@ def test_roll_jepa_adapter_inference_and_async_scheduler(tmp_path=None):
         obs1["eef_state"][9] = 38.0  # object resistance
         raw1 = adapter.infer(obs1, {"seed": 0, "episode": 0, "anchor_index": 1, "prefix_absolute": None})
         abs1 = decode(raw1, obs1["eef_state"], "eef20_relative")
-        # Since last_cmd_claw was seeded from abs0[0, 9] (~70mm) and zero-weight model outputs delta=0,
+        # Since last_cmd_claw_traj stayed near ~70mm and zero-weight model outputs delta=0,
         # abs1[0, 9] must stay near abs0[0, 9] rather than jumping to blocked 38mm!
         assert abs(abs1[0, 9] - abs0[0, 9]) < 1e-3
+
+        # Mid-chunk gripper close interpolation: simulate a chunk that was open (70mm) at step 0
+        # and closed (0mm) by step 10; next infer 10 steps (~0.333s) later must feed ~0mm, not stale 70mm.
+        closing_traj = np.tile(np.array([[70.0, 100.0]], dtype=np.float32), (24, 1))
+        closing_traj[6:, 0] = 0.0
+        adapter._last_cmd_claw_traj = closing_traj
+        adapter._last_timestamp = 10.3
+        obs1b = {"images": images, "eef_state": anchor.copy(), "timestamp": 10.3 + 10.0 / 30.0}
+        obs1b["eef_state"][9] = 38.0  # measured opening blocked by grasped object
+        raw1b = adapter.infer(obs1b, {"seed": 0, "episode": 0, "anchor_index": 2, "prefix_absolute": None})
+        abs1b = decode(raw1b, obs1b["eef_state"], "eef20_relative")
+        assert abs(abs1b[0, 9] - 0.0) < 1e-3
 
         # After > 2s pause/rehome, gripper memory resets to live measured feedback
         obs2 = {"images": images, "eef_state": anchor.copy(), "timestamp": 15.0}
         obs2["eef_state"][9] = 25.0
-        raw2 = adapter.infer(obs2, {"seed": 0, "episode": 0, "anchor_index": 2, "prefix_absolute": None})
+        raw2 = adapter.infer(obs2, {"seed": 0, "episode": 0, "anchor_index": 3, "prefix_absolute": None})
         abs2 = decode(raw2, obs2["eef_state"], "eef20_relative")
         assert abs(abs2[0, 9] - 25.0) < 1e-3
 

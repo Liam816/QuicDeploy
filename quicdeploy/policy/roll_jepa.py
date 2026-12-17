@@ -52,6 +52,7 @@ class RollJEPAAdapter(PolicyAdapter):
         self.model = model.to(config["device"]).eval().requires_grad_(False)
 
         self._horizon = int(config["horizon"])
+        self._action_dt_s = float(config.get("action_dt_s", 1.0 / 30.0))
         self._image_size = tuple(int(v) for v in model_config["image_size"])  # (W, H)
         self._train_cameras = tuple(model_config["camera_names"])
         self._deploy_cameras = tuple(TRAIN_TO_DEPLOY_CAMERA[c] for c in self._train_cameras)
@@ -59,7 +60,7 @@ class RollJEPAAdapter(PolicyAdapter):
         self._task_id = int(bundle["inference_config"].get("predictor", {}).get("default_task_id", 0))
         self._proprio_min = self.model.proprio_min.detach().cpu().numpy().astype(np.float32)
         self._proprio_max = self.model.proprio_max.detach().cpu().numpy().astype(np.float32)
-        self._last_cmd_claw = None
+        self._last_cmd_claw_traj = None
         self._last_timestamp = None
         self.inference_diagnostics = {}
 
@@ -89,7 +90,7 @@ class RollJEPAAdapter(PolicyAdapter):
             raise ValueError("Roll-JEPA does not support fixed RTC prefixes (fixed_prefix_steps must be 0)")
 
     def reset(self):
-        self._last_cmd_claw = None
+        self._last_cmd_claw_traj = None
         self._last_timestamp = None
         self.inference_diagnostics = {}
 
@@ -135,12 +136,23 @@ class RollJEPAAdapter(PolicyAdapter):
         state_in = anchor.astype(np.float32).copy()
 
         ts = observation.get("timestamp")
-        if ts is not None and self._last_timestamp is not None and abs(float(ts) - self._last_timestamp) > 2.0:
-            # Pause / rehome gap detected: re-seed gripper state from live feedback.
-            self._last_cmd_claw = None
-        if self._action_mode == "delta_from_state" and self._last_cmd_claw is not None:
-            # Keep commanded gripper continuity when gripping an object (measured opening != command).
-            state_in[[9, 19]] = self._last_cmd_claw
+        if self._action_mode == "delta_from_state" and self._last_cmd_claw_traj is not None:
+            if ts is None or self._last_timestamp is None:
+                self._last_cmd_claw_traj = None
+            else:
+                dt = float(ts) - self._last_timestamp
+                if dt < 0.0 or dt > 2.0:
+                    # Pause / rehome / clock rewind detected: re-seed gripper from live feedback.
+                    self._last_cmd_claw_traj = None
+                else:
+                    # Interpolate the commanded gripper from the previous chunk at elapsed dt,
+                    # avoiding both stale step-0 lag and object-contact feedback mismatch.
+                    traj = self._last_cmd_claw_traj
+                    u = float(np.clip(dt / max(self._action_dt_s, 1e-6), 0.0, len(traj) - 1))
+                    lo = int(np.floor(u))
+                    hi = min(lo + 1, len(traj) - 1)
+                    alpha = u - lo
+                    state_in[[9, 19]] = ((1.0 - alpha) * traj[lo] + alpha * traj[hi]).astype(np.float32)
 
         pixel_values = torch.from_numpy(self.preprocess(observation["images"])).to(dev)
         state_tensor = torch.from_numpy(state_in).view(1, 1, 20).to(dev)
@@ -154,9 +166,9 @@ class RollJEPAAdapter(PolicyAdapter):
         if pred_abs_np.shape != (self._horizon, 20) or not np.isfinite(pred_abs_np).all():
             raise ValueError(f"Invalid Roll-JEPA prediction shape or non-finite values: {pred_abs_np.shape}")
 
-        # Update commanded gripper memory for delta_from_state continuity.
-        self._last_cmd_claw = np.clip(
-            pred_abs_np[0, [9, 19]], self._proprio_min[[9, 19]], self._proprio_max[[9, 19]]
+        # Retain full commanded gripper chunk for elapsed-time interpolation on the next step.
+        self._last_cmd_claw_traj = np.clip(
+            pred_abs_np[:, [9, 19]], self._proprio_min[[9, 19]], self._proprio_max[[9, 19]]
         ).astype(np.float32)
         if ts is not None:
             self._last_timestamp = float(ts)
