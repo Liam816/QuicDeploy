@@ -166,7 +166,9 @@ def run_import(input_dir, *, precision="fp16", dry_run=False, hardlink_weights=F
                            "model": f"models/{name}.json"}
                 if "hardware" in inspection:
                     profile["hardware"] = inspection["hardware"]
-                if inspection["temporal_sampling"]:
+                if inspection.get("execution"):
+                    profile["execution"] = inspection["execution"]
+                elif inspection["temporal_sampling"]:
                     profile["execution"] = {"prefetch_remaining_steps": 23}
                 if "object_id" in plan:
                     profile["runtime"] = {"object_id": plan["object_id"]}

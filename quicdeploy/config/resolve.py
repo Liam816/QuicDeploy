@@ -263,16 +263,20 @@ def resolve(config_path, *, model_card=None):
         if model.get(key, PHYSICAL_CONTRACT[key]) != hardware["kinematics"].get(key, PHYSICAL_CONTRACT[key]):
             raise ValueError(f"Model and hardware coordinate contracts differ: {key}")
     object_ids = []
-    if model.get("artifact_format") in (quicforge.FORMAT, "quicforge_temporal_lva_v1"):
+    if model.get("artifact_format") in (quicforge.FORMAT, "quicforge_temporal_lva_v1", "roll_jepa_eef20_v1"):
         if model["artifact_format"] == quicforge.FORMAT:
             bundle = quicforge.load_bundle(model, verify_hashes=False)
             object_ids = quicforge.object_adaln_ids(bundle["model_config"])
+        elif model["artifact_format"] == "roll_jepa_eef20_v1":
+            from .roll_jepa import load_bundle
+
+            bundle = load_bundle(model, verify_hashes=False)
         else:
             from .temporal import load_bundle
 
             bundle = load_bundle(model, verify_hashes=False)
         if bundle["conversion"]["kinematics"].get("urdf_sha256") != sha256(hardware["kinematics"]["urdf"]):
-            raise ValueError("QuicForge training URDF differs from deployment kinematics")
+            raise ValueError("Training URDF differs from deployment kinematics")
     if object_ids:
         model["object_id"] = quicforge.validate_object_id(settings["runtime"].get("object_id"), object_ids)
     elif "object_id" in settings["runtime"]:

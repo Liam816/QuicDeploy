@@ -61,6 +61,14 @@ LVA_ADAPTERS.update({"quicdeploy.policy.quicforge:QuicForgeLVAAdapter": "float32
                      "quicdeploy.policy.quicforge:QuicForgeLVAFP16Adapter": "float16"})
 LVA_ADAPTERS.update({"quicdeploy.policy.temporal:TemporalLVAAdapter": "float32",
                      "quicdeploy.policy.temporal:TemporalLVAFP16Adapter": "float16"})
+ROLL_JEPA_ADAPTERS = {
+    "quicdeploy.policy.roll_jepa:RollJEPAAdapter": "float32",
+    "quicdeploy.policy.roll_jepa:RollJEPAFP16Adapter": "float16",
+}
+
+
+def roll_jepa_adapter_defaults(adapter):
+    return {"weight_dtype": ROLL_JEPA_ADAPTERS[adapter], "uses_state": True, "uses_language": False}
 
 
 def adapter_defaults(adapter):
@@ -102,6 +110,15 @@ def expand_model(card):
         if not isinstance(identity, dict) or not {"epoch", "global_step"} <= identity.keys():
             raise ValueError("LVA metadata.checkpoint requires epoch and global_step for identity checks")
         model["checkpoint_epoch"], model["global_step"] = identity["epoch"], identity["global_step"]
+    elif adapter in ROLL_JEPA_ADAPTERS:
+        for key, value in roll_jepa_adapter_defaults(adapter).items():
+            if key in model and model[key] != value:
+                raise ValueError(f"Roll-JEPA adapter capability mismatch: {key}")
+            model.setdefault(key, value)
+        identity = metadata.get("checkpoint", {})
+        if not isinstance(identity, dict) or not {"epoch", "global_step"} <= identity.keys():
+            raise ValueError("Roll-JEPA metadata.checkpoint requires epoch and global_step for identity checks")
+        model["checkpoint_epoch"], model["global_step"] = identity["epoch"], identity["global_step"]
     # Current Action-GT predicts its first target one training step after observation.
     # 当前 Action-GT 首个目标位于观测后一个训练步；显式值仍交由契约校验。
     if model.get("supervision") == "action" and model.get("target_contract", {}).get("first_target_offset_steps") == 1:
@@ -130,6 +147,11 @@ def compact_card(card):
         for key, value in {"resize": [480, 640], "color": "RGB"}.items():
             if model.get("preprocessing", {}).get(key) == value:
                 model["preprocessing"].pop(key)
+    elif model.get("adapter") in ROLL_JEPA_ADAPTERS:
+        metadata["checkpoint"] = {"epoch": model.pop("checkpoint_epoch"), "global_step": model.pop("global_step")}
+        for key, value in roll_jepa_adapter_defaults(model["adapter"]).items():
+            if model.get(key) == value:
+                model.pop(key)
     if (model.get("supervision") == "action"
             and model.get("target_contract", {}).get("first_target_offset_steps") == 1
             and model.get("first_target_offset_s") == model.get("action_dt_s")):
@@ -194,6 +216,16 @@ def validate_model(model):
         expected.add(str(Path(model["export_metadata"]).resolve()))
         if not expected <= set(artifact_paths(model)):
             raise ValueError("Temporal card must pin all bundle members and inference code")
+    if model.get("adapter", "").startswith("quicdeploy.policy.roll_jepa:") and model.get("artifact_format") != "roll_jepa_eef20_v1":
+        raise ValueError("Roll-JEPA adapter requires roll_jepa_eef20_v1")
+    if model.get("artifact_format") == "roll_jepa_eef20_v1":
+        from .roll_jepa import load_bundle, code_paths
+
+        bundle = load_bundle(model, verify_hashes=False)
+        expected = {str(p.resolve()) for p in (*bundle["paths"].values(), *code_paths())}
+        expected.add(str(Path(model["export_metadata"]).resolve()))
+        if not expected <= set(artifact_paths(model)):
+            raise ValueError("Roll-JEPA card must pin all bundle members and inference code")
 
 
 def resolved_model(model, owner):

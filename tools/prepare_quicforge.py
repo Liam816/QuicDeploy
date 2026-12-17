@@ -87,7 +87,7 @@ def import_source(input_dir, checkpoint_name, conversion_meta, *, transfer_manif
         provenance["export_manifest_sha256"] = sha256(source / "manifest.json")
     model_config = dict(manifest["model"])
     model_config.pop("weights", None)
-    model_config.update(manifest["model_capabilities"]["inference_kwargs"])
+    model_config.update(manifest.get("model_capabilities", {}).get("inference_kwargs", {}))
     if portable:
         require(load_json(source / "model_config.json"), model_config, "flat exported model config")
         require(load_json(source / "inference_config.json"), manifest["inference"], "flat exported inference config")
@@ -120,16 +120,17 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
         input_dir, checkpoint_name, conversions, transfer_manifest=transfer_manifest)
     stats = load_json(paths["normalization"])
     metadata = [load_json(Path(p)) for p in conversions]
+    roll_jepa = model_config.get("type") == "RollJEPA_CNNBPTTPolicy"
     conversion = dict(metadata[0])
     aggregated = "quicforge_sources" in conversion
-    if aggregated:
+    if aggregated and not roll_jepa:
         # A downloaded aggregate keeps every source in training order. Validate
         # the embedded identities before exposing the existing bundle contract.
         # 下载的汇总文件按训练顺序保留各源；先校验内嵌身份，再转换为既有部署契约。
         if len(metadata) != 1:
             raise ValueError("Use one aggregated conversion file or separate per-dataset files")
         metadata = validate_aggregate_sources(conversion, training["data"]["datasets"])
-    if len(metadata) > 1 or aggregated:
+    if (len(metadata) > 1 or aggregated) and not roll_jepa:
         # Preserve every dataset's original metadata inside one pinned bundle
         # member; top-level physical fields retain the existing runtime API.
         # 在同一受哈希约束的文件中保留各数据集原始元数据，顶层物理字段兼容现有运行接口。
@@ -138,8 +139,14 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
     temporal = model_config.get("type") in {"TemporalLVADecoder", "CachedTemporalLVADecoder"}
     bundle_format = FORMAT
     sampling = None
+    roll_jepa_meta = None
     physical = PHYSICAL_CONTRACT
-    if temporal:
+    if roll_jepa:
+        from quicdeploy.config.roll_jepa import FORMAT as ROLL_JEPA_FORMAT, validate_roll_jepa
+        bundle_format = ROLL_JEPA_FORMAT
+        roll_jepa_meta = validate_roll_jepa(model_config, inference, stats, training, manifest, conversion)
+        physical = roll_jepa_meta["physical"]
+    elif temporal:
         from quicdeploy.config.temporal import FORMAT as TEMPORAL_FORMAT, validate_temporal
         bundle_format = TEMPORAL_FORMAT
         sampling = validate_temporal(model_config, inference, stats, training, manifest, conversion)
@@ -167,9 +174,16 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
     if dry_run:
         inspection = {"model_type": model_config["type"], "epoch": manifest["epoch"],
                       "global_step": manifest["global_step"], "temporal_sampling": sampling}
+        if roll_jepa_meta is not None:
+            inspection["execution"] = {
+                "mode": "async",
+                "prefix_steps": 0,
+                "n_action_steps": roll_jepa_meta["execution_horizon"],
+                "prefetch_remaining_steps": roll_jepa_meta["prefetch_remaining_steps"],
+            }
         if physical == PIPERX_EE_CONTRACT:
             inspection["hardware"] = "hardware/piper_x/ee/hardware.yaml"
-        if not temporal and (ids := object_adaln_ids(model_config)):
+        if not temporal and not roll_jepa and (ids := object_adaln_ids(model_config)):
             inspection["object_ids"] = ids
         return inspection
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -193,55 +207,110 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
         hashes = {name: sha256(bundle / name) for name in sorted(FILES)}
         if hashes["weights.pt"] != sha256(paths["weights"]):
             raise ValueError("Weights changed while copying")
+        if roll_jepa_meta is not None:
+            contract = {
+                **physical,
+                "horizon": roll_jepa_meta["horizon"],
+                "action_dt_s": 1 / roll_jepa_meta["fps"],
+                "first_target_offset_s": 1 / roll_jepa_meta["fps"],
+                "fixed_prefix_steps": 0,
+                "target_contract": roll_jepa_meta["target_contract"],
+                "action_mode": roll_jepa_meta["action_mode"],
+                "image_size": roll_jepa_meta["image_size"],
+                "camera_map": CAMERA_MAP,
+            }
+        else:
+            contract = {**physical, "horizon": 50, "action_dt_s": 1 / 30,
+                        "first_target_offset_s": 1 / 30, "fixed_prefix_steps": 10,
+                        "target_contract": TARGET, "history_frames": 1, "camera_map": CAMERA_MAP}
+            if temporal:
+                contract.pop("history_frames")
+                contract["temporal_sampling"] = sampling
         deployment = {"schema_version": 1, "format": bundle_format, "files": hashes,
                       "source": {**provenance,
                                  "epoch": manifest["epoch"], "global_step": manifest["global_step"],
                                  "input_weights_sha256": hashes["weights.pt"]},
-                      "contract": {**physical, "horizon": 50, "action_dt_s": 1 / 30,
-                                   "first_target_offset_s": 1 / 30, "fixed_prefix_steps": 10,
-                                   "target_contract": TARGET, "history_frames": 1, "camera_map": CAMERA_MAP}}
-        if temporal:
-            deployment["contract"].pop("history_frames")
-            deployment["contract"]["temporal_sampling"] = sampling
+                      "contract": contract}
         (bundle / "deployment_manifest.json").write_text(json.dumps(deployment, indent=2) + "\n")
         bundle.rename(output)
-    code = code_paths(model_config) if not temporal else []
-    if temporal:
+    if roll_jepa:
+        from quicdeploy.config.roll_jepa import code_paths as roll_jepa_code_paths, preprocessing_spec
+        code = roll_jepa_code_paths()
+    elif temporal:
         from quicdeploy.config.temporal import code_paths as temporal_code_paths
         code = temporal_code_paths()
+    else:
+        code = code_paths(model_config)
     for precision, card_path in cards.items():
         if card_path.exists():
             raise FileExistsError(f"Refusing to overwrite model card: {card_path}")
         relative = lambda p: os.path.relpath(p, card_path.parent)
-        model = {**physical, "id": card_path.stem,
-                 "name": f"{training.get('experiment', {}).get('name', card_stem)} · Epoch {manifest['epoch']} · Step {manifest['global_step']} · {precision.upper()}",
-                 "architecture": "DINOv3 + FM", "artifact_format": bundle_format,
-                 "adapter": "quicdeploy.policy.quicforge:" + ("QuicForgeLVAAdapter" if precision == "fp32" else "QuicForgeLVAFP16Adapter"),
-                 "artifact_dir": relative(output), "weights": relative(output / "weights.pt"),
-                 "normalization": relative(output / "normalization.json"),
-                 "export_metadata": relative(output / "deployment_manifest.json"),
-                 "weights_sha256": hashes["weights.pt"], "checkpoint_epoch": manifest["epoch"],
-                 "global_step": manifest["global_step"], "weights_variant": "model", "weight_dtype": "float32" if precision == "fp32" else "float16",
-                 "layerscale_dtype": "float32", "horizon": 50, "action_dt_s": 1 / 30,
-                 "first_target_offset_s": 1 / 30, "fixed_prefix_steps": 10, "supervision": "action",
-                 "target_contract": TARGET, "cameras": ["left_wrist", "head", "right_wrist"],
-                 "preprocessing": PREPROCESSING, "uses_state": False, "uses_language": False, "demo": False,
-                 "output_domain": "physical", "timing_domain": "stored_recording_time", "dataset_split": "training_replay",
-                 "num_steps": 10, "guidance_scale": 0, "noise_std": 1, "device": "cuda", "cpu_threads": 4,
-                 "runtime_versions": {"torch": "2.11.0+cu128", "numpy": "2.2.6"},
-                 "implementation_files": [relative(output / p) for p in sorted(FILES - {"weights.pt", "normalization.json"})]
-                                         + [relative(p) for p in code]}
-        if temporal:
-            variant = model_config.get("backbone", "dinov3_vitb16")
-            model.update(name=f"{training.get('experiment', {}).get('name', card_stem)} · Epoch {manifest['epoch']} · Step {manifest['global_step']} · {precision.upper()}",
-                         architecture=("DINOv3 ViT-L/16" if variant == "dinov3_vitl16" else "DINOv3 ViT-B")
-                                      + " + spatial queries + temporal queries + FM",
-                         temporal_sampling=sampling,
-                         adapter="quicdeploy.policy.temporal:" +
-                                 ("TemporalLVAAdapter" if precision == "fp32" else "TemporalLVAFP16Adapter"))
+        if roll_jepa_meta is not None:
+            model = {
+                **physical,
+                "id": card_path.stem,
+                "name": f"{card_stem} · Epoch {manifest['epoch']} · Step {manifest['global_step']} · {precision.upper()}",
+                "architecture": f"Roll-JEPA ResNet-18 ({roll_jepa_meta['action_mode']})",
+                "artifact_format": bundle_format,
+                "adapter": "quicdeploy.policy.roll_jepa:" + ("RollJEPAAdapter" if precision == "fp32" else "RollJEPAFP16Adapter"),
+                "artifact_dir": relative(output),
+                "weights": relative(output / "weights.pt"),
+                "normalization": relative(output / "normalization.json"),
+                "export_metadata": relative(output / "deployment_manifest.json"),
+                "weights_sha256": hashes["weights.pt"],
+                "checkpoint_epoch": manifest["epoch"],
+                "global_step": manifest["global_step"],
+                "weight_dtype": "float32" if precision == "fp32" else "float16",
+                "horizon": roll_jepa_meta["horizon"],
+                "action_dt_s": 1 / roll_jepa_meta["fps"],
+                "first_target_offset_s": 1 / roll_jepa_meta["fps"],
+                "fixed_prefix_steps": 0,
+                "supervision": "action",
+                "target_contract": roll_jepa_meta["target_contract"],
+                "cameras": ["left_wrist", "head", "right_wrist"],
+                "preprocessing": preprocessing_spec(roll_jepa_meta["image_size"]),
+                "uses_state": True,
+                "uses_language": False,
+                "demo": False,
+                "output_domain": "physical",
+                "timing_domain": "stored_recording_time",
+                "dataset_split": "training_replay",
+                "device": "cuda",
+                "cpu_threads": 4,
+                "runtime_versions": {"torch": "2.11.0+cu128", "numpy": "2.2.6"},
+                "implementation_files": [relative(output / p) for p in sorted(FILES - {"weights.pt", "normalization.json"})]
+                                        + [relative(p) for p in code],
+            }
         else:
-            model["architecture"] = ("DINOv3 ViT-B/16 + FM" if backbone_variant(model_config) == "dinov3_vitb16"
-                                     else "DINOv3 ViT-L/16 + FM")
+            model = {**physical, "id": card_path.stem,
+                     "name": f"{training.get('experiment', {}).get('name', card_stem)} · Epoch {manifest['epoch']} · Step {manifest['global_step']} · {precision.upper()}",
+                     "architecture": "DINOv3 + FM", "artifact_format": bundle_format,
+                     "adapter": "quicdeploy.policy.quicforge:" + ("QuicForgeLVAAdapter" if precision == "fp32" else "QuicForgeLVAFP16Adapter"),
+                     "artifact_dir": relative(output), "weights": relative(output / "weights.pt"),
+                     "normalization": relative(output / "normalization.json"),
+                     "export_metadata": relative(output / "deployment_manifest.json"),
+                     "weights_sha256": hashes["weights.pt"], "checkpoint_epoch": manifest["epoch"],
+                     "global_step": manifest["global_step"], "weights_variant": "model", "weight_dtype": "float32" if precision == "fp32" else "float16",
+                     "layerscale_dtype": "float32", "horizon": 50, "action_dt_s": 1 / 30,
+                     "first_target_offset_s": 1 / 30, "fixed_prefix_steps": 10, "supervision": "action",
+                     "target_contract": TARGET, "cameras": ["left_wrist", "head", "right_wrist"],
+                     "preprocessing": PREPROCESSING, "uses_state": False, "uses_language": False, "demo": False,
+                     "output_domain": "physical", "timing_domain": "stored_recording_time", "dataset_split": "training_replay",
+                     "num_steps": 10, "guidance_scale": 0, "noise_std": 1, "device": "cuda", "cpu_threads": 4,
+                     "runtime_versions": {"torch": "2.11.0+cu128", "numpy": "2.2.6"},
+                     "implementation_files": [relative(output / p) for p in sorted(FILES - {"weights.pt", "normalization.json"})]
+                                             + [relative(p) for p in code]}
+            if temporal:
+                variant = model_config.get("backbone", "dinov3_vitb16")
+                model.update(name=f"{training.get('experiment', {}).get('name', card_stem)} · Epoch {manifest['epoch']} · Step {manifest['global_step']} · {precision.upper()}",
+                             architecture=("DINOv3 ViT-L/16" if variant == "dinov3_vitl16" else "DINOv3 ViT-B")
+                                          + " + spatial queries + temporal queries + FM",
+                             temporal_sampling=sampling,
+                             adapter="quicdeploy.policy.temporal:" +
+                                     ("TemporalLVAAdapter" if precision == "fp32" else "TemporalLVAFP16Adapter"))
+            else:
+                model["architecture"] = ("DINOv3 ViT-B/16 + FM" if backbone_variant(model_config) == "dinov3_vitb16"
+                                         else "DINOv3 ViT-L/16 + FM")
         card_path.write_text(json.dumps(compact_card({"schema_version": 1, "model": model}), indent=2, ensure_ascii=False) + "\n")
         register(card_path, relative=True)
         print(card_path)
