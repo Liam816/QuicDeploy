@@ -415,6 +415,244 @@ def test_roll_jepa_adapter_inference_and_async_scheduler(tmp_path=None):
             ctx.cleanup()
 
 
+def _make_roll_jepa_flow_flat_dir(
+    root: Path,
+    *,
+    name: str = "gyh_piper_eef20_flow_rtc_test",
+    image_size: list[int] | None = None,
+    horizon: int = 48,
+    max_delay: int = 10,
+    embed_dim: int = 64,
+    urdf_sha256: str = PIPER_CONTROL_URDF_SHA256,
+    real_torch_weights: bool = False,
+) -> Path:
+    if image_size is None:
+        image_size = [320, 240]
+    src = root / name
+    src.mkdir(parents=True, exist_ok=True)
+
+    training_cfg = {
+        "common": {"action_dim": 20, "state_dim": 20, "action_chunk_size": horizon},
+        "dataset": {
+            "task_suites": ["quicrobot_gyh"],
+            "dataset_dirs": {"quicrobot_gyh": "/data/dummy"},
+            "norm_stats_path": "/data/dummy/stats_rel48.json",
+            "data_mode": "train",
+            "first_target_offset": 1,
+            "camera_names": ["top", "left_wrist", "right_wrist"],
+            "image_size": image_size,
+        },
+        "model": {
+            "use_proprio": False,
+            "use_jepa": True,
+            "embed_dim": embed_dim,
+            "vision_encoder": {"type": "resnet18", "pretrained": True, "weights_path": "/data/resnet18.pth", "unfreeze_epoch": 10},
+            "flow_decoder": {"time_dim": 32, "n_att_layer": 2, "num_heads": 8, "ffn_dropout": 0.0, "max_delay": max_delay},
+            "future_feature_bptt": {"steps": 4, "action_chunk_size": horizon // 4},
+            "future_feature_mlp": {"hidden_dims": [128, 128]},
+        },
+        "inference": {"num_steps": 10, "action_execution_horizon": 30},
+    }
+
+    mcfg_clean = json.loads(json.dumps(training_cfg["model"]))
+    mcfg_clean["vision_encoder"]["pretrained"] = False
+    mcfg_clean["vision_encoder"]["weights_path"] = None
+    mcfg_clean["use_jepa"] = False
+
+    model_config = {
+        "type": "RollJEPA_FlowRTCPolicy",
+        "architecture": "Roll-JEPA-Flow-RTC",
+        "common": training_cfg["common"],
+        "model": mcfg_clean,
+        "camera_names": ["top", "left_wrist", "right_wrist"],
+        "image_size": image_size,
+        "task_names": ["task1_bimanual_piper"],
+        "action_space_mode": "eef20",
+        "protocol": "eef20_relative",
+        "use_proprio": False,
+        "max_delay": max_delay,
+        "first_target_offset_steps": 1,
+        "weights_variant": "ema",
+    }
+    inference_config = {
+        "device": "cuda",
+        "precision": "fp32",
+        "predictor": {
+            "type": "RollJEPAFlowRTCPredictor",
+            "action_chunk_size": horizon,
+            "action_execution_horizon": 30,
+            "max_delay": max_delay,
+            "num_steps": 10,
+            "default_task_id": 0,
+            "task_names": ["task1_bimanual_piper"],
+        },
+    }
+    mu = np.zeros(20, dtype=np.float64)
+    mu[[3, 7, 13, 17]] = 1.0  # identity relative rotation columns
+    mu[9] = 30.0
+    mu[19] = 100.0
+    std = np.full(20, 0.05, dtype=np.float64)
+    std[[9, 19]] = [30.0, 1.0]
+    norm = {
+        "schema_version": 1,
+        "normalization_mode": "zscore_eef20_relative",
+        "protocol": "eef20_relative",
+        "horizon": horizon,
+        "first_target_offset_steps": 1,
+        "camera_order": ["top", "left_wrist", "right_wrist"],
+        "image_size": image_size,
+        "mu": mu.tolist(),
+        "mean": mu.tolist(),
+        "std": std.tolist(),
+    }
+    conv_entry = {
+        "schema_version": 1,
+        "source_robot_type": "piper_bimanual",
+        "robot_profile": "piper_x",
+        "fps": 30,
+        "kinematics": {
+            "urdf_sha256": urdf_sha256,
+            "left": {"base_link": "world", "end_link": "left_Link6"},
+            "right": {"base_link": "world", "end_link": "right_Link6"},
+        },
+        "pose_labels": {
+            "position_unit": "meters",
+            "gripper_unit": "millimeters",
+            "rotation_representation": "rotation_6d_first_two_columns",
+            "tcp_offset_applied": False,
+        },
+        "camera_map": {
+            "observation.images.head": "top",
+            "observation.images.left_wrist": "left_wrist",
+            "observation.images.right_wrist": "right_wrist",
+        },
+    }
+    conversion_meta = {**conv_entry, "quicforge_primary_source": 0,
+                       "quicforge_sources": [{"metadata_available": True, "metadata": conv_entry}]}
+    manifest = {
+        "format_version": 1,
+        "name": "epoch_050_step_00011000",
+        "epoch": 50,
+        "global_step": 11000,
+        "config_hash": _canonical_hash(training_cfg),
+        "model": model_config,
+        "inference": inference_config,
+        "model_capabilities": {"inference_kwargs": {}},
+    }
+    (src / "model_config.json").write_text(json.dumps(model_config, indent=2), encoding="utf-8")
+    (src / "inference_config.json").write_text(json.dumps(inference_config, indent=2), encoding="utf-8")
+    (src / "normalization.json").write_text(json.dumps(norm, indent=2), encoding="utf-8")
+    (src / "config.resolved.json").write_text(json.dumps(training_cfg, indent=2), encoding="utf-8")
+    (src / "checkpoint_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (src / "conversion_meta.json").write_text(json.dumps(conversion_meta, indent=2), encoding="utf-8")
+
+    if real_torch_weights:
+        import torch
+        from quicdeploy.policy.backends.roll_jepa import build_roll_jepa_flow_model
+
+        model = build_roll_jepa_flow_model(model_config)
+        with torch.no_grad():
+            for p in model.parameters():
+                p.zero_()
+            model.action_mu.copy_(torch.tensor(mu, dtype=torch.float32))
+            model.action_std.copy_(torch.tensor(std, dtype=torch.float32))
+        torch.save(model.state_dict(), src / "model.pt")
+        torch.save({"format": "roll_jepa_flow_rtc_eef20_v1"}, src / "preproc.pt")
+    else:
+        (src / "model.pt").write_bytes(b"synthetic-roll-jepa-flow-weights")
+        (src / "preproc.pt").write_bytes(b"synthetic-roll-jepa-flow-preproc")
+    return src
+
+
+def test_roll_jepa_flow_rtc_import_resolve_and_inference(tmp_path=None):
+    ctx = tempfile.TemporaryDirectory() if tmp_path is None else None
+    root = Path(ctx.name) if ctx else tmp_path
+    proj, saved = _with_isolated_project(root)
+    try:
+        source = _make_roll_jepa_flow_flat_dir(
+            root, name="gyh_flow_rtc_run", real_torch_weights=HAS_TORCH
+        )
+        preview = workflow.run_import(source, precision="fp32", dry_run=True)
+        assert preview["status"] == "dry_run"
+        assert preview["model_type"] == "RollJEPA_FlowRTCPolicy"
+        assert preview["execution"] == {
+            "mode": "async", "prefix_steps": 10, "n_action_steps": 30, "prefetch_remaining_steps": 14
+        }
+
+        result = workflow.run_import(source, precision="fp32")
+        assert result["status"] == "passed"
+        tpaths = workflow.targets("gyh_flow_rtc_run")
+        cfg = resolve(tpaths["config"])
+        assert cfg["execution"]["mode"] == "async"
+        assert cfg["execution"]["prefix_steps"] == 10
+        assert cfg["model"]["uses_state"] is False
+        assert cfg["model"]["fixed_prefix_steps"] == 10
+        assert cfg["model"]["num_steps"] == 10
+        assert cfg["model"]["adapter"] == "quicdeploy.policy.roll_jepa:RollJEPAFlowAdapter"
+
+        if not HAS_TORCH:
+            print("SKIP torch flow-rtc inference test (torch not installed in this Python env)")
+            return
+
+        import torch
+        from quicdeploy.common.geometry import relative_prefix
+        from quicdeploy.policy.base import load_adapter
+
+        model_cfg = dict(
+            cfg["model"],
+            device="cpu",
+            runtime_versions={"torch": torch.__version__, "numpy": np.__version__},
+        )
+        adapter = load_adapter(model_cfg)
+        adapter.warmup()
+
+        anchor = _valid_anchor_eef20()
+        images = {
+            "left_wrist": np.full((480, 640, 3), 100, dtype=np.uint8),
+            "head": np.full((480, 640, 3), 120, dtype=np.uint8),
+            "right_wrist": np.full((480, 640, 3), 140, dtype=np.uint8),
+        }
+        obs0 = {"images": images, "eef_state": anchor.copy(), "timestamp": 10.0}
+        raw0 = adapter.infer(obs0, {"seed": 0, "episode": 0, "anchor_index": 0, "prefix_absolute": None})
+        assert raw0.shape == (48, 20)
+        abs0 = decode(raw0, anchor, "eef20_relative")
+        validate_pose(abs0)
+
+        # Vision-only check: shifting eef_state must NOT change cold-start relative output!
+        anchor_shifted = anchor.copy()
+        anchor_shifted[:3] += np.array([0.08, -0.05, 0.04])
+        obs0_shifted = {"images": images, "eef_state": anchor_shifted, "timestamp": 10.0}
+        raw0_shifted = adapter.infer(obs0_shifted, {"seed": 0, "episode": 0, "anchor_index": 0, "prefix_absolute": None})
+        assert np.allclose(raw0, raw0_shifted, atol=1e-7)
+
+        # Clean-Prefix RTC check: prefix_absolute (10 steps) must survive ODE exactly!
+        prefix_abs = abs0[10:20].copy()
+        raw_rtc = adapter.infer(obs0, {"seed": 0, "episode": 0, "anchor_index": 1, "prefix_absolute": prefix_abs})
+        expected_rel = relative_prefix(prefix_abs, anchor)
+        assert np.max(np.abs(raw_rtc[:10] - expected_rel)) < 1e-12
+
+        # End-to-end QueueScheduler async RTC handoff & blending test
+        sched = QueueScheduler(cfg["model"], cfg["execution"], cfg["postprocess"])
+        req0 = sched.prepare(0, 10.0, anchor, requested_at=10.0)
+        assert req0.prefix_u is None
+        pred0 = sched.accept(raw0, req0, received_at=10.005, held_verified=True)
+        assert pred0.selected_steps == 30
+        t_due = pred0.next_request_time
+        assert sched.should_request(t_due)
+        req1 = sched.prepare(1, t_due, anchor, requested_at=t_due)
+        assert req1.prefix_u is not None and req1.prefix_u.shape == (10, 20)
+        raw1 = adapter.infer(obs0, {"seed": 0, "episode": 0, "anchor_index": 1, "prefix_absolute": req1.prefix_u})
+        pred1 = sched.accept(raw1, req1, received_at=t_due + 0.005)
+        assert pred1.gap_s == 0.0
+        assert pred1.fused_steps > 0
+        tgt = sched.target(pred1.e.times[0] + 0.02)
+        assert tgt is not None and tgt.shape == (20,)
+    finally:
+        _restore_project(saved)
+        if ctx:
+            ctx.cleanup()
+
+
 if __name__ == "__main__":
     test_roll_jepa_v2_import_and_resolve_real_hardware()
     print("PASS: test_roll_jepa_v2_import_and_resolve_real_hardware")
@@ -422,3 +660,5 @@ if __name__ == "__main__":
     print("PASS: test_roll_jepa_v1_absolute_and_rejects_joint14")
     test_roll_jepa_adapter_inference_and_async_scheduler()
     print("PASS: test_roll_jepa_adapter_inference_and_async_scheduler")
+    test_roll_jepa_flow_rtc_import_resolve_and_inference()
+    print("PASS: test_roll_jepa_flow_rtc_import_resolve_and_inference")

@@ -120,7 +120,7 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
         input_dir, checkpoint_name, conversions, transfer_manifest=transfer_manifest)
     stats = load_json(paths["normalization"])
     metadata = [load_json(Path(p)) for p in conversions]
-    roll_jepa = model_config.get("type") == "RollJEPA_CNNBPTTPolicy"
+    roll_jepa = model_config.get("type") in ("RollJEPA_CNNBPTTPolicy", "RollJEPA_FlowRTCPolicy")
     conversion = dict(metadata[0])
     aggregated = "quicforge_sources" in conversion
     if aggregated and not roll_jepa:
@@ -142,9 +142,9 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
     roll_jepa_meta = None
     physical = PHYSICAL_CONTRACT
     if roll_jepa:
-        from quicdeploy.config.roll_jepa import FORMAT as ROLL_JEPA_FORMAT, validate_roll_jepa
-        bundle_format = ROLL_JEPA_FORMAT
+        from quicdeploy.config.roll_jepa import validate_roll_jepa
         roll_jepa_meta = validate_roll_jepa(model_config, inference, stats, training, manifest, conversion)
+        bundle_format = roll_jepa_meta["bundle_format"]
         physical = roll_jepa_meta["physical"]
     elif temporal:
         from quicdeploy.config.temporal import FORMAT as TEMPORAL_FORMAT, validate_temporal
@@ -177,7 +177,7 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
         if roll_jepa_meta is not None:
             inspection["execution"] = {
                 "mode": "async",
-                "prefix_steps": 0,
+                "prefix_steps": roll_jepa_meta["fixed_prefix_steps"],
                 "n_action_steps": roll_jepa_meta["execution_horizon"],
                 "prefetch_remaining_steps": roll_jepa_meta["prefetch_remaining_steps"],
             }
@@ -213,7 +213,7 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
                 "horizon": roll_jepa_meta["horizon"],
                 "action_dt_s": 1 / roll_jepa_meta["fps"],
                 "first_target_offset_s": 1 / roll_jepa_meta["fps"],
-                "fixed_prefix_steps": 0,
+                "fixed_prefix_steps": roll_jepa_meta["fixed_prefix_steps"],
                 "target_contract": roll_jepa_meta["target_contract"],
                 "action_mode": roll_jepa_meta["action_mode"],
                 "image_size": roll_jepa_meta["image_size"],
@@ -246,13 +246,19 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
             raise FileExistsError(f"Refusing to overwrite model card: {card_path}")
         relative = lambda p: os.path.relpath(p, card_path.parent)
         if roll_jepa_meta is not None:
+            if roll_jepa_meta["is_flow_rtc"]:
+                adapter_name = "RollJEPAFlowAdapter" if precision == "fp32" else "RollJEPAFlowFP16Adapter"
+                arch_label = "Roll-JEPA ResNet-18 + Spatial FM + RTC (vision-only)"
+            else:
+                adapter_name = "RollJEPAAdapter" if precision == "fp32" else "RollJEPAFP16Adapter"
+                arch_label = f"Roll-JEPA ResNet-18 ({roll_jepa_meta['action_mode']})"
             model = {
                 **physical,
                 "id": card_path.stem,
                 "name": f"{card_stem} · Epoch {manifest['epoch']} · Step {manifest['global_step']} · {precision.upper()}",
-                "architecture": f"Roll-JEPA ResNet-18 ({roll_jepa_meta['action_mode']})",
+                "architecture": arch_label,
                 "artifact_format": bundle_format,
-                "adapter": "quicdeploy.policy.roll_jepa:" + ("RollJEPAAdapter" if precision == "fp32" else "RollJEPAFP16Adapter"),
+                "adapter": "quicdeploy.policy.roll_jepa:" + adapter_name,
                 "artifact_dir": relative(output),
                 "weights": relative(output / "weights.pt"),
                 "normalization": relative(output / "normalization.json"),
@@ -264,12 +270,12 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
                 "horizon": roll_jepa_meta["horizon"],
                 "action_dt_s": 1 / roll_jepa_meta["fps"],
                 "first_target_offset_s": 1 / roll_jepa_meta["fps"],
-                "fixed_prefix_steps": 0,
+                "fixed_prefix_steps": roll_jepa_meta["fixed_prefix_steps"],
                 "supervision": "action",
                 "target_contract": roll_jepa_meta["target_contract"],
                 "cameras": ["left_wrist", "head", "right_wrist"],
                 "preprocessing": preprocessing_spec(roll_jepa_meta["image_size"]),
-                "uses_state": True,
+                "uses_state": roll_jepa_meta["uses_state"],
                 "uses_language": False,
                 "demo": False,
                 "output_domain": "physical",
@@ -281,6 +287,9 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
                 "implementation_files": [relative(output / p) for p in sorted(FILES - {"weights.pt", "normalization.json"})]
                                         + [relative(p) for p in code],
             }
+            if roll_jepa_meta["is_flow_rtc"]:
+                model["num_steps"] = roll_jepa_meta["num_steps"]
+                model["weights_variant"] = roll_jepa_meta["weights_variant"]
         else:
             model = {**physical, "id": card_path.stem,
                      "name": f"{training.get('experiment', {}).get('name', card_stem)} · Epoch {manifest['epoch']} · Step {manifest['global_step']} · {precision.upper()}",

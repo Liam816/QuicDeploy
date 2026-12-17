@@ -97,7 +97,7 @@ class ConcatSelfAttentionAdapter(nn.Module):
         self.use_2d_pos_embed = bool(use_2d_pos_embed)
         self.input_norm = nn.LayerNorm(feat_dim)
         self.feature_proj = nn.Linear(feat_dim, embed_dim)
-        self.query_tokens = nn.Parameter(torch.empty(1, self.query_num, embed_dim))
+        self.query_tokens = nn.Parameter(torch.zeros(1, self.query_num, embed_dim))
         layer = nn.TransformerEncoderLayer(
             embed_dim,
             num_heads,

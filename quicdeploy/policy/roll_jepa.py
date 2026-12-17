@@ -192,3 +192,166 @@ class RollJEPAFP16Adapter(RollJEPAAdapter):
     """CUDA FP16 autocast execution with FP32 parameters and normalization buffers."""
 
     _fp16 = True
+
+
+class RollJEPAFlowAdapter(PolicyAdapter):
+    """Vision-only Roll-JEPA Flow Matching + Clean-Prefix RTC adapter (no proprio input)."""
+
+    _fp16 = False
+
+    def load(self, config):
+        from ..config.roll_jepa import load_bundle
+
+        bundle = load_bundle(config, verify_hashes=True)
+        if not bundle["meta"]["is_flow_rtc"]:
+            raise ValueError("RollJEPAFlowAdapter requires a RollJEPA_FlowRTCPolicy bundle")
+        expected_dtype = "float16" if self._fp16 else "float32"
+        if config.get("weight_dtype") != expected_dtype:
+            raise ValueError(f"RollJEPAFlowAdapter requires {expected_dtype} execution")
+        self._configure_runtime(config)
+
+        torch = self.torch
+        from .backends.roll_jepa import build_roll_jepa_flow_model
+
+        weights = torch.load(config["weights"], map_location="cpu", weights_only=True, mmap=True)
+        if not isinstance(weights, dict) or not weights or not all(torch.is_tensor(v) for v in weights.values()):
+            raise ValueError("Roll-JEPA Flow weights must be a plain state_dict")
+        for name, tensor in weights.items():
+            if tensor.is_floating_point() and (tensor.dtype != torch.float32 or not torch.isfinite(tensor).all()):
+                raise ValueError(f"Roll-JEPA Flow parameter tensor must be finite FP32: {name}")
+
+        model_config = bundle["model_config"]
+        model = build_roll_jepa_flow_model(model_config)
+        model.load_state_dict(weights, strict=True, assign=True)
+        self.model = model.to(config["device"]).eval().requires_grad_(False)
+
+        self._horizon = int(config["horizon"])
+        self._fixed_prefix_steps = int(config["fixed_prefix_steps"])
+        self._num_steps = int(config.get("num_steps", 10))
+        self._image_size = tuple(int(v) for v in model_config["image_size"])  # (W, H)
+        self._train_cameras = tuple(model_config["camera_names"])
+        self._deploy_cameras = tuple(TRAIN_TO_DEPLOY_CAMERA[c] for c in self._train_cameras)
+        self._task_id = int(bundle["inference_config"].get("predictor", {}).get("default_task_id", 0))
+        stats = bundle["stats"]
+        self.mean = np.asarray(stats["mu"], dtype=np.float64)
+        self.std = np.asarray(stats["std"], dtype=np.float64)
+        if (self.mean.shape != (20,) or self.std.shape != (20,)
+                or not np.isfinite([self.mean, self.std]).all() or np.any(self.std <= 0)):
+            raise ValueError("Invalid Roll-JEPA Flow-RTC normalization stats")
+        self.inference_diagnostics = {}
+
+    def _configure_runtime(self, config):
+        import torch
+
+        self.config = config
+        self.torch = torch
+        pinned = config.get("runtime_versions")
+        if pinned is not None and pinned != {"torch": torch.__version__, "numpy": np.__version__}:
+            raise ValueError(
+                f"Runtime differs from deployment preparation: expected {pinned}, "
+                f"got torch={torch.__version__}, numpy={np.__version__}"
+            )
+        if config["device"] not in ("cpu", "cuda"):
+            raise ValueError("Explicit CPU or CUDA device required")
+        if self._fp16 and config["device"] != "cuda":
+            raise ValueError("Roll-JEPA Flow FP16 adapter requires CUDA")
+        if config["device"] == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError("CUDA unavailable; no live CPU fallback")
+            torch.cuda.init()
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+        torch.set_num_threads(int(config.get("cpu_threads", 4)))
+
+    def warmup(self):
+        torch = self.torch
+        w, h = self._image_size
+        dev = self.config["device"]
+        dummy_px = torch.zeros((1, len(self._deploy_cameras), 3, h, w), dtype=torch.uint8, device=dev)
+        dummy_tid = torch.tensor([self._task_id], dtype=torch.long, device=dev)
+        amp = torch.autocast("cuda", dtype=torch.float16) if self._fp16 else nullcontext()
+        with torch.inference_mode(), amp:
+            _ = self.model.inference(dummy_px, dummy_tid, action_prefix=None, delay=0, num_steps=self._num_steps)
+        if dev == "cuda":
+            torch.cuda.synchronize()
+
+    def preprocess(self, images):
+        target_w, target_h = self._image_size
+        views = []
+        for deploy_cam in self._deploy_cameras:
+            if deploy_cam not in images:
+                raise KeyError(f"Missing camera image: {deploy_cam}")
+            img = images[deploy_cam]
+            if img.ndim != 3 or img.shape[2] != 3 or img.dtype != np.uint8:
+                raise ValueError(f"{deploy_cam}: expected HWC uint8 RGB image, got {img.shape} {img.dtype}")
+            if (img.shape[1], img.shape[0]) != (target_w, target_h):
+                interp = cv2.INTER_AREA if (target_w <= img.shape[1] and target_h <= img.shape[0]) else cv2.INTER_LINEAR
+                img = cv2.resize(img, (target_w, target_h), interpolation=interp)
+            views.append(np.ascontiguousarray(img.transpose(2, 0, 1)))
+        return np.stack(views, axis=0)[None]  # (1, 3, 3, H, W) uint8
+
+    def infer(self, observation, context):
+        torch = self.torch
+        dev = self.config["device"]
+        pixel_values = torch.from_numpy(self.preprocess(observation["images"])).to(dev)
+        task_ids = torch.tensor([self._task_id], dtype=torch.long, device=dev)
+
+        seed = (int(context.get("seed", 0)) * 1000003
+                + int(context.get("episode", 0)) * 100003
+                + int(context.get("anchor_index", 0)))
+        noise = torch.randn(
+            (1, self._horizon, 20), generator=torch.Generator().manual_seed(seed)
+        ).to(dev)
+
+        size = 0
+        relative = prefix = None
+        absolute = context.get("prefix_absolute") if context else None
+        if absolute is not None:
+            absolute = np.asarray(absolute, dtype=np.float64)
+            if absolute.ndim != 2 or absolute.shape[1] != 20 or not 1 <= len(absolute) <= self._fixed_prefix_steps:
+                raise ValueError(
+                    f"RTC prefix must contain 1..{self._fixed_prefix_steps} old absolute EEF20 targets"
+                )
+            size = len(absolute)
+            relative = relative_prefix(absolute, observation["eef_state"])
+            prefix = torch.as_tensor((relative - self.mean) / self.std, dtype=torch.float32, device=dev)[None]
+
+        amp = torch.autocast("cuda", dtype=torch.float16) if self._fp16 else nullcontext()
+        with torch.inference_mode(), amp:
+            prediction = self.model.inference(
+                pixel_values,
+                task_ids,
+                action_prefix=prefix,
+                delay=size,
+                num_steps=self._num_steps,
+                noise=noise,
+            )
+
+        if prefix is not None:
+            expected = prefix.to(dtype=prediction.dtype)
+            if not torch.equal(prediction[:, :size], expected):
+                raise ValueError("Roll-JEPA Flow-RTC clean prefix changed during ODE denoising")
+
+        normalized = prediction[0].float().cpu().numpy().astype(np.float64)
+        output = normalized * self.std + self.mean
+        if output.shape != (self._horizon, 20) or not np.isfinite(output).all():
+            raise ValueError(f"Invalid Roll-JEPA Flow-RTC prediction: {output.shape}")
+        if relative is not None:
+            # Remove FP16/FP32 round-trip error on the fixed clean prefix.
+            output[:size] = relative
+
+        if self.config.get("record_diagnostics", False):
+            self.inference_diagnostics = {
+                "normalized_output": normalized.tolist(),
+                "prefix_steps": size,
+                "noise_seed": seed,
+            }
+        else:
+            self.inference_diagnostics = {}
+        return validate_pose(output)
+
+
+class RollJEPAFlowFP16Adapter(RollJEPAFlowAdapter):
+    """CUDA FP16 autocast execution for Roll-JEPA Flow Matching + RTC."""
+
+    _fp16 = True

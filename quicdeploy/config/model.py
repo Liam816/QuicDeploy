@@ -62,13 +62,16 @@ LVA_ADAPTERS.update({"quicdeploy.policy.quicforge:QuicForgeLVAAdapter": "float32
 LVA_ADAPTERS.update({"quicdeploy.policy.temporal:TemporalLVAAdapter": "float32",
                      "quicdeploy.policy.temporal:TemporalLVAFP16Adapter": "float16"})
 ROLL_JEPA_ADAPTERS = {
-    "quicdeploy.policy.roll_jepa:RollJEPAAdapter": "float32",
-    "quicdeploy.policy.roll_jepa:RollJEPAFP16Adapter": "float16",
+    "quicdeploy.policy.roll_jepa:RollJEPAAdapter": ("float32", True),
+    "quicdeploy.policy.roll_jepa:RollJEPAFP16Adapter": ("float16", True),
+    "quicdeploy.policy.roll_jepa:RollJEPAFlowAdapter": ("float32", False),
+    "quicdeploy.policy.roll_jepa:RollJEPAFlowFP16Adapter": ("float16", False),
 }
 
 
 def roll_jepa_adapter_defaults(adapter):
-    return {"weight_dtype": ROLL_JEPA_ADAPTERS[adapter], "uses_state": True, "uses_language": False}
+    dtype, uses_state = ROLL_JEPA_ADAPTERS[adapter]
+    return {"weight_dtype": dtype, "uses_state": uses_state, "uses_language": False}
 
 
 def adapter_defaults(adapter):
@@ -216,9 +219,10 @@ def validate_model(model):
         expected.add(str(Path(model["export_metadata"]).resolve()))
         if not expected <= set(artifact_paths(model)):
             raise ValueError("Temporal card must pin all bundle members and inference code")
-    if model.get("adapter", "").startswith("quicdeploy.policy.roll_jepa:") and model.get("artifact_format") != "roll_jepa_eef20_v1":
-        raise ValueError("Roll-JEPA adapter requires roll_jepa_eef20_v1")
-    if model.get("artifact_format") == "roll_jepa_eef20_v1":
+    if (model.get("adapter", "").startswith("quicdeploy.policy.roll_jepa:")
+            and model.get("artifact_format") not in ("roll_jepa_eef20_v1", "roll_jepa_flow_rtc_eef20_v1")):
+        raise ValueError("Roll-JEPA adapter requires roll_jepa_eef20_v1 or roll_jepa_flow_rtc_eef20_v1")
+    if model.get("artifact_format") in ("roll_jepa_eef20_v1", "roll_jepa_flow_rtc_eef20_v1"):
         from .roll_jepa import load_bundle, code_paths
 
         bundle = load_bundle(model, verify_hashes=False)
