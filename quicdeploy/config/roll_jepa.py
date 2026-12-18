@@ -63,6 +63,12 @@ def _validate_bounds(section, label):
         raise ValueError(f"Roll-JEPA {label} requires finite 20D min/max vectors with max >= min")
 
 
+def _validate_image_size(image_size, label):
+    if (not isinstance(image_size, list) or len(image_size) != 2
+            or not all(is_int(v) and v >= 64 for v in image_size)):
+        raise ValueError(f"Invalid {label} image_size [W, H]: {image_size!r}")
+
+
 def _validate_zscore(stats):
     mu = np.asarray(stats.get("mu"), dtype=np.float64)
     std = np.asarray(stats.get("std"), dtype=np.float64)
@@ -126,9 +132,7 @@ def validate_roll_jepa_flow(model_config, inference, stats, training, checkpoint
     require(encoder.get("weights_path"), None, "Roll-JEPA Flow-RTC offline inference weights_path")
     require(model_config.get("camera_names"), MODEL_CAMERA_ORDER, "Roll-JEPA Flow-RTC camera_names")
     image_size = model_config.get("image_size")
-    if (not isinstance(image_size, list) or len(image_size) != 2
-            or not all(is_int(v) and v >= 64 for v in image_size)):
-        raise ValueError(f"Invalid Roll-JEPA Flow-RTC image_size [W, H]: {image_size!r}")
+    _validate_image_size(image_size, "Roll-JEPA Flow-RTC")
     task_names = model_config.get("task_names")
     if not isinstance(task_names, list) or not task_names:
         raise ValueError("Roll-JEPA Flow-RTC requires a non-empty task_names list")
@@ -160,7 +164,9 @@ def validate_roll_jepa_flow(model_config, inference, stats, training, checkpoint
     require(stats.get("protocol"), "eef20_relative", "Roll-JEPA Flow-RTC stats protocol")
     require(stats.get("horizon"), horizon, "Roll-JEPA Flow-RTC stats horizon")
     require(stats.get("camera_order"), MODEL_CAMERA_ORDER, "Roll-JEPA Flow-RTC stats camera_order")
-    require(stats.get("image_size"), image_size, "Roll-JEPA Flow-RTC stats image_size")
+    # Flow-RTC mu/std normalize EEF20 actions. The stats file records the source
+    # resolution, while model_config and training.dataset determine the visual input.
+    _validate_image_size(stats.get("image_size"), "Roll-JEPA Flow-RTC stats")
     _validate_zscore(stats)
     _validate_conversion(conversion)
 
@@ -212,9 +218,7 @@ def validate_roll_jepa(model_config, inference, stats, training, checkpoint, con
     require(encoder.get("weights_path"), None, "Roll-JEPA offline inference weights_path")
     require(model_config.get("camera_names"), MODEL_CAMERA_ORDER, "Roll-JEPA camera_names")
     image_size = model_config.get("image_size")
-    if (not isinstance(image_size, list) or len(image_size) != 2
-            or not all(is_int(v) and v >= 64 for v in image_size)):
-        raise ValueError(f"Invalid Roll-JEPA image_size [W, H]: {image_size!r}")
+    _validate_image_size(image_size, "Roll-JEPA")
     task_names = model_config.get("task_names")
     if not isinstance(task_names, list) or not task_names:
         raise ValueError("Roll-JEPA requires a non-empty task_names list")

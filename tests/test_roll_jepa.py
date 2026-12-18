@@ -420,6 +420,7 @@ def _make_roll_jepa_flow_flat_dir(
     *,
     name: str = "gyh_piper_eef20_flow_rtc_test",
     image_size: list[int] | None = None,
+    stats_image_size: list[int] | None = None,
     horizon: int = 48,
     max_delay: int = 10,
     embed_dim: int = 64,
@@ -500,7 +501,7 @@ def _make_roll_jepa_flow_flat_dir(
         "horizon": horizon,
         "first_target_offset_steps": 1,
         "camera_order": ["top", "left_wrist", "right_wrist"],
-        "image_size": image_size,
+        "image_size": image_size if stats_image_size is None else stats_image_size,
         "mu": mu.tolist(),
         "mean": mu.tolist(),
         "std": std.tolist(),
@@ -565,16 +566,53 @@ def _make_roll_jepa_flow_flat_dir(
 
 
 def test_roll_jepa_flow_rtc_import_resolve_and_inference(tmp_path=None):
+    _check_flow_rtc(tmp_path, image_size=[320, 240], stats_image_size=[320, 240])
+
+
+def test_roll_jepa_flow_rtc_high_resolution(tmp_path=None):
+    _check_flow_rtc(tmp_path, image_size=[480, 360], stats_image_size=[320, 240])
+
+
+def test_roll_jepa_flow_rtc_rejects_invalid_metadata(tmp_path):
+    from quicdeploy.config.roll_jepa import validate_roll_jepa_flow
+
+    source = _make_roll_jepa_flow_flat_dir(tmp_path, image_size=[480, 360], stats_image_size=[320, 240])
+    manifest = json.loads((source / "checkpoint_manifest.json").read_text())
+    training = json.loads((source / "config.resolved.json").read_text())
+    conversion = json.loads((source / "conversion_meta.json").read_text())
+    stats = json.loads((source / "normalization.json").read_text())
+
+    def validate(**overrides):
+        validate_roll_jepa_flow(manifest["model"], manifest["inference"], {**stats, **overrides},
+                                training, manifest, conversion)
+
+    for size in (None, [320], [True, 240], [320, 0]):
+        with np.testing.assert_raises_regex(ValueError, "stats image_size"):
+            validate(image_size=size)
+    with np.testing.assert_raises_regex(ValueError, "mu/std"):
+        validate(std=[0.0] * 20)
+    with np.testing.assert_raises_regex(ValueError, "stats horizon"):
+        validate(horizon=24)
+    training["dataset"]["image_size"] = [320, 240]
+    with np.testing.assert_raises_regex(ValueError, "training.dataset.image_size"):
+        validate()
+
+
+def _check_flow_rtc(tmp_path, *, image_size, stats_image_size):
     ctx = tempfile.TemporaryDirectory() if tmp_path is None else None
     root = Path(ctx.name) if ctx else tmp_path
     proj, saved = _with_isolated_project(root)
     try:
         source = _make_roll_jepa_flow_flat_dir(
-            root, name="gyh_flow_rtc_run", real_torch_weights=HAS_TORCH
+            root, name="gyh_flow_rtc_run", image_size=image_size, stats_image_size=stats_image_size,
+            real_torch_weights=HAS_TORCH,
         )
+        stats_hash = sha256(source / "normalization.json")
         preview = workflow.run_import(source, precision="fp32", dry_run=True)
         assert preview["status"] == "dry_run"
         assert preview["model_type"] == "RollJEPA_FlowRTCPolicy"
+        assert preview["image_size"] == image_size
+        assert preview["stats_image_size"] == stats_image_size
         assert preview["execution"] == {
             "mode": "async", "prefix_steps": 10, "n_action_steps": 30, "prefetch_remaining_steps": 14
         }
@@ -583,6 +621,10 @@ def test_roll_jepa_flow_rtc_import_resolve_and_inference(tmp_path=None):
         assert result["status"] == "passed"
         tpaths = workflow.targets("gyh_flow_rtc_run")
         cfg = resolve(tpaths["config"])
+        assert sha256(source / "normalization.json") == sha256(tpaths["bundle"] / "normalization.json") == stats_hash
+        manifest = json.loads((tpaths["bundle"] / "deployment_manifest.json").read_text())
+        assert manifest["contract"]["image_size"] == image_size
+        assert cfg["model"]["preprocessing"]["resize"] == image_size[::-1]
         assert cfg["execution"]["mode"] == "async"
         assert cfg["execution"]["prefix_steps"] == 10
         assert cfg["model"]["uses_state"] is False
@@ -612,6 +654,7 @@ def test_roll_jepa_flow_rtc_import_resolve_and_inference(tmp_path=None):
             "head": np.full((480, 640, 3), 120, dtype=np.uint8),
             "right_wrist": np.full((480, 640, 3), 140, dtype=np.uint8),
         }
+        assert adapter.preprocess(images).shape == (1, 3, 3, image_size[1], image_size[0])
         obs0 = {"images": images, "eef_state": anchor.copy(), "timestamp": 10.0}
         raw0 = adapter.infer(obs0, {"seed": 0, "episode": 0, "anchor_index": 0, "prefix_absolute": None})
         assert raw0.shape == (48, 20)
@@ -662,3 +705,5 @@ if __name__ == "__main__":
     print("PASS: test_roll_jepa_adapter_inference_and_async_scheduler")
     test_roll_jepa_flow_rtc_import_resolve_and_inference()
     print("PASS: test_roll_jepa_flow_rtc_import_resolve_and_inference")
+    test_roll_jepa_flow_rtc_high_resolution()
+    print("PASS: test_roll_jepa_flow_rtc_high_resolution")

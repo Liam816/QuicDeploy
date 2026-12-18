@@ -224,7 +224,7 @@ def test_resolve_rejects_training_deployment_urdf_mismatch(bundle, tmp_path, mon
     monkeypatch.setattr(resolver, "load_hardware", lambda path, sources: {"kinematics": {"urdf": str(urdf)}})
     # resolve also fingerprints the card path; use a real temporary file.
     card = tmp_path / "card.json"; card.write_text("{}")
-    with pytest.raises(ValueError, match="training URDF differs"):
+    with pytest.raises(ValueError, match="Training URDF differs"):
         resolver.resolve(PROJECT_ROOT / "configs/runtime.yaml", model_card=card)
 
 

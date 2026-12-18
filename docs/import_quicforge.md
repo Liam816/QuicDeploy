@@ -35,6 +35,13 @@ checkpoint_dir/
 旧格式未记录实际标签路径时，按原始目录名加 `_kvdb` 核对。
 模型结构、采样或坐标契约不受支持时，导入会报错，不会从文件名猜测兼容性。
 
+Roll-JEPA Flow-RTC 的图像尺寸由 `model_config.json` 的 `image_size` 和
+`config.resolved.json` 的 `dataset.image_size` 共同确定，两者必须一致。
+`normalization.json` 的 `mu` 和 `std` 用于 20 维相对动作归一化，允许复用不同分辨率的动作统计。
+例如，480×360 模型可以使用标记为 320×240 的统计文件。导入会原样保留该文件，
+在预览和回执中分别显示 `image_size: [480, 360]` 和 `stats_image_size: [320, 240]`（宽、高）。
+模型卡的 `preprocessing.resize` 按高、宽记录为 `[360, 480]`。
+
 缓存训练的 ViT-L/16 模型保持训练特征和骨干精度，见
 [CachedTemporal ViT-L/16 部署与验证](cached_temporal_vitl16_deployment.md)。
 同盘空间受限时，可显式加 `--hardlink-weights` 复用源权重 inode；默认仍复制。
@@ -140,6 +147,10 @@ QUICDEPLOY_WEBVIZ=1 bash scripts/start_pick2box_v2.sh --run
 ```bash
 python -m quicdeploy register-model configs/models/pick2box_v2.json --relative
 ```
+
+Roll-JEPA 模型卡也会锁定 `quicdeploy/config/roll_jepa.py`。升级后若旧卡提示该文件
+`Model artifact changed after registration`，请先核对源码变更，确认权重、归一化和其余文件
+与原卡一致，再用上述命令重新登记对应的旧卡。首次导入的新模型无需此步骤。
 
 完整性校验与模型能力评估分别进行；哈希一致不代表模型已经学好任务。
 

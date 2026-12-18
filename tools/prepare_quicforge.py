@@ -175,6 +175,9 @@ def prepare(input_dir, checkpoint_name, conversion_meta, output, card_stem, *, t
         inspection = {"model_type": model_config["type"], "epoch": manifest["epoch"],
                       "global_step": manifest["global_step"], "temporal_sampling": sampling}
         if roll_jepa_meta is not None:
+            if roll_jepa_meta["is_flow_rtc"]:
+                inspection["image_size"] = roll_jepa_meta["image_size"]
+                inspection["stats_image_size"] = stats["image_size"]
             inspection["execution"] = {
                 "mode": "async",
                 "prefix_steps": roll_jepa_meta["fixed_prefix_steps"],
